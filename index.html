@@ -37,9 +37,10 @@ button.on{background:#2e9e4f;color:#fff;border-color:#2e9e4f}
   <label><input type="checkbox" id="fP" checked>県道</label>
   <label><input type="checkbox" id="fV">行った路線のみ</label>
   <button id="quick" title="ONの間は区間をクリックするだけで 行った/未 を切り替え">クイック記録 OFF</button>
-  <button id="exp">書き出し</button><button id="imp">読み込み</button>
+  <button id="tl" title="Googleタイムライン(Takeout/端末書き出し)のJSONから走行区間を自動判定">タイムライン取込</button> <button id="exp">書き出し</button><button id="imp">読み込み</button>
  </div>
  <div id="list"></div>
+<div id="tlbox" style="display:none;position:fixed;z-index:9999;left:50%;top:50%;transform:translate(-50%,-50%);width:min(520px,92vw);max-height:80vh;overflow:auto;background:#fff;border:1px solid #888;border-radius:8px;padding:14px;box-shadow:0 4px 24px #0006"></div>
 </div>
 <div id="map"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -148,6 +149,98 @@ document.getElementById('quick').onclick=function(){quick=!quick;this.classList.
 document.getElementById('exp').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(visits,null,1)],{type:'application/json'}));a.download='visits_'+cur+'.json';a.click();};
 document.getElementById('imp').onclick=()=>{const i=document.createElement('input');i.type='file';i.accept='.json';i.onchange=async()=>{
   visits=JSON.parse(await i.files[0].text());routes.forEach(r=>r.segs.forEach(s=>s.line.setStyle(style(s))));save();refreshStats();renderList();};i.click();};
+
+// ===== Googleタイムライン取込 =====
+const RX=/(-?\d{1,3}\.\d+)\s*°?\s*,\s*(-?\d{1,3}\.\d+)/;
+function tlExtract(root,pts){
+  const dateKeys=['startTime','timestamp','time','startTimestamp','timestampMs'];
+  function tms(v){if(v==null)return null;if(typeof v==='number'||/^\d{12,}$/.test(v))return +v;const t=Date.parse(v);return isNaN(t)?null:t;}
+  function walk(o,t){
+    if(Array.isArray(o)){for(const x of o)walk(x,t);return;}
+    if(o&&typeof o==='object'){
+      let tt=t;
+      for(const k of dateKeys){if(k in o&&typeof o[k]!=='object'){const v=tms(o[k]);if(v){tt=v;break;}}}
+      if('latitudeE7' in o&&'longitudeE7' in o){pts.push([o.latitudeE7/1e7,o.longitudeE7/1e7,tt]);}
+      else if('latE7' in o&&'lngE7' in o){pts.push([o.latE7/1e7,o.lngE7/1e7,tt]);}
+      else if('lat' in o&&'lng' in o&&typeof o.lat==='number'){pts.push([o.lat,o.lng,tt]);}
+      for(const k in o){
+        const v=o[k];
+        if(typeof v==='string'&&(k==='point'||k==='LatLng'||k==='latLng'||k==='start'||k==='end')){
+          const m=RX.exec(v.replace(/^geo:/,''));if(m)pts.push([+m[1],+m[2],tms(o.time)||tt]);
+        }else if(typeof v==='object')walk(v,tt);
+      }
+    }
+  }
+  walk(root,null);
+}
+const M_LAT=111000,M_LNG=91000;
+function tlBuild(pts){
+  const cell=new Map();const put=(la,ln,t)=>{const k=Math.floor(la/0.0004)+','+Math.floor(ln/0.0005);let a=cell.get(k);if(!a){a=[];cell.set(k,a);}a.push(la,ln,t||0);};
+  let prev=null,n=0;
+  for(const p of pts){
+    if(p[0]<34.4||p[0]>35.8||p[1]<137.3||p[1]>139.3){prev=null;continue;}
+    put(p[0],p[1],p[2]);n++;
+    if(prev){
+      const dy=(p[0]-prev[0])*M_LAT,dx=(p[1]-prev[1])*M_LNG,d=Math.hypot(dx,dy);
+      const dt=(p[2]&&prev[2])?Math.abs(p[2]-prev[2]):0;
+      if(d>30&&d<4000&&dt<3600e3){const st=Math.ceil(d/25);for(let i=1;i<st;i++){const f=i/st;put(prev[0]+(p[0]-prev[0])*f,prev[1]+(p[1]-prev[1])*f,p[2]);n++;}}
+    }
+    prev=p;
+  }
+  return {cell,n};
+}
+function tlNear(cell,la,ln,tol){
+  const ci=Math.floor(la/0.0004),cj=Math.floor(ln/0.0005);let best=null;
+  for(let i=ci-1;i<=ci+1;i++)for(let j=cj-1;j<=cj+1;j++){
+    const a=cell.get(i+','+j);if(!a)continue;
+    for(let k=0;k<a.length;k+=3){if(Math.hypot((a[k]-la)*M_LAT,(a[k+1]-ln)*M_LNG)<=tol){const t=a[k+2];return t||1;}}
+  }
+  return 0;
+}
+function segSamples(s){
+  if(s._smp)return s._smp;const out=[];
+  for(const line of s.l){for(let i=0;i<line.length-1;i++){
+    const a=line[i],b=line[i+1],d=Math.hypot((b[0]-a[0])*M_LAT,(b[1]-a[1])*M_LNG),st=Math.max(1,Math.round(d/40));
+    for(let q=0;q<st;q++){const f=q/st;out.push([a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f]);}
+  }const e=line[line.length-1];out.push(e);}
+  return s._smp=out;
+}
+function tlMatch(cell){
+  const res=[];
+  for(const r of routes)for(const s of r.segs){
+    const sm=segSamples(s);let hit=0,tmin=0;
+    for(const [la,ln] of sm){const t=tlNear(cell,la,ln,40);if(t){hit++;if(t>1&&(!tmin||t<tmin))tmin=t;}}
+    if(hit/sm.length>=0.75)res.push({s,t:tmin});
+  }
+  return res;
+}
+const tlbox=document.getElementById('tlbox');
+function tlMsg(html){tlbox.style.display='block';tlbox.innerHTML=html+'<div style="margin-top:8px;text-align:right"><button id="tlclose">閉じる</button></div>';document.getElementById('tlclose').onclick=()=>tlbox.style.display='none';}
+document.getElementById('tl').onclick=()=>{
+  tlMsg('<b>Googleタイムライン取込</b><br><small>Takeoutの「Records.json」「Semantic Location History」、またはスマホのタイムライン「書き出し」(Timeline.json / location-history.json) を選びます。複数ファイル可。ファイルは外部に送られず、このブラウザ内だけで処理します。静岡県内の走行軌跡が道路と重なる区間（75%以上が40m以内）を「行った」候補にします。</small><br><br><input type="file" id="tlf" accept=".json" multiple>');
+  document.getElementById('tlf').onchange=async e=>{
+    const files=[...e.target.files];if(!files.length)return;
+    const pts=[];
+    for(let i=0;i<files.length;i++){
+      tlMsg(`読み込み中… ${i+1}/${files.length} ${files[i].name}`);await new Promise(r=>setTimeout(r,30));
+      try{tlExtract(JSON.parse(await files[i].text()),pts);}catch(err){tlMsg('読めないファイルです: '+files[i].name+'<br><small>'+err.message+'</small>');return;}
+    }
+    tlMsg(`解析中… 位置 ${pts.length.toLocaleString()} 点`);await new Promise(r=>setTimeout(r,30));
+    const {cell,n}=tlBuild(pts);
+    if(!n){tlMsg('静岡県内の位置データが見つかりませんでした。ファイルの形式か期間を確認してください。');return;}
+    const hits=tlMatch(cell),fresh=hits.filter(h=>!visits[h.s.id]);
+    const by={};for(const h of fresh){(by[h.s.route.name]=by[h.s.route.name]||{k:0,c:0}).k+=h.s.km;by[h.s.route.name].c++;}
+    const km=fresh.reduce((a,h)=>a+h.s.km,0);
+    const rows=Object.entries(by).sort((a,b)=>b[1].k-a[1].k).slice(0,40).map(([k,v])=>`<li>${k.replace(/^静岡/,'')} ${v.k.toFixed(1)}km（${v.c}区間）</li>`).join('');
+    tlbox.style.display='block';
+    tlbox.innerHTML=`<b>判定結果</b><br>静岡県内の位置 ${n.toLocaleString()} 点（補間込み）<br>道路と一致: ${hits.length}区間 / うち新規 <b>${fresh.length}区間・約${km.toFixed(0)}km</b>（${Object.keys(by).length}路線）<ul style="max-height:30vh;overflow:auto;font-size:12px">${rows}</ul><small>日付は軌跡の最初の通過日時、メモは「Googleタイムライン」になります。</small><div style="margin-top:8px;text-align:right"><button id="tlok" class="on">この${fresh.length}区間を記録する</button> <button id="tlclose">やめる</button></div>`;
+    document.getElementById('tlclose').onclick=()=>tlbox.style.display='none';
+    document.getElementById('tlok').onclick=()=>{
+      for(const h of fresh)setVisited(h.s,true,h.t>1?new Date(h.t+9*3600e3).toISOString().slice(0,10):undefined,'Googleタイムライン');
+      save();refreshStats();renderList();tlbox.style.display='none';
+    };
+  };
+};
 
 function saveProfiles(){localStorage.setItem('szroads.profiles',JSON.stringify(profiles));localStorage.setItem('szroads.cur',cur);}
 function drawProf(){const s=document.getElementById('psel');s.innerHTML=profiles.map(p=>`<option${p===cur?' selected':''}>${p.replace(/</g,'&lt;')}</option>`).join('');}
